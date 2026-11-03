@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -19,8 +20,21 @@ from base_math import format_integer, parse_integer
 WORD_RE = re.compile(r"[A-Za-z0-9']+")
 ACTION_ID_RE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 DESTRUCTIVE_ACTION_PARTS = frozenset(
-    {"delete", "destroy", "erase", "kill", "remove", "selfdelete", "shutdown", "suicide", "terminate", "wipe"}
+    {
+        "delete",
+        "destroy",
+        "erase",
+        "kill",
+        "remove",
+        "selfdelete",
+        "shutdown",
+        "suicide",
+        "terminate",
+        "wipe",
+    }
 )
+MAX_ACTION_ARGUMENT_BYTES = 16_384
+MAX_PREPARED_CHANGE_BYTES = 1_048_576
 REFUSAL = "I cannot answer from the supplied sources."
 RADIX_CHECK_CYCLES = (2, 10, 12, 60)
 GROUNDING_POLICY_VERSION = "grounding-v2"
@@ -98,6 +112,15 @@ def ensure_schema(connection: sqlite3.Connection) -> None:
             entry_hash TEXT NOT NULL,
             created_at REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS operator_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id TEXT NOT NULL UNIQUE,
+            operator_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            previous_hash TEXT NOT NULL,
+            entry_hash TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS cycle (
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
             request_count INTEGER NOT NULL,
@@ -138,6 +161,22 @@ def ensure_schema(connection: sqlite3.Connection) -> None:
             connection.execute(f"ALTER TABLE cache ADD COLUMN {column} {declaration}")
 
 
+def _connect_database(
+    database: str | Path, *, check_same_thread: bool
+) -> sqlite3.Connection:
+    connection = sqlite3.connect(
+        str(database),
+        timeout=5.0,
+        isolation_level=None,
+        check_same_thread=check_same_thread,
+    )
+    connection.execute("PRAGMA busy_timeout = 5000")
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.execute("PRAGMA synchronous = FULL")
+    return connection
+
+
 class Governor:
     """Applies the fixed gates before returning an adapter-generated answer.
 
@@ -156,6 +195,10 @@ class Governor:
         allowed_organizations: Sequence[str] = (),
         allowed_scopes: Sequence[str] = (),
         allowed_actions: Sequence[str] = (),
+        approval_required_actions: Sequence[str] | None = None,
+        approval_verifier: Callable[
+            [str, str, str, str, str, str, str, str], bool
+        ] | None = None,
     ) -> None:
         for name, value in (
             ("max_query_tokens", max_query_tokens),
@@ -169,10 +212,10 @@ class Governor:
         ):
             if (
                 isinstance(values, str)
-                or not values
+                or values is None
                 or any(not isinstance(value, str) or not value.strip() for value in values)
             ):
-                raise ValueError(f"{name} must contain non-empty strings")
+                raise ValueError(f"{name} must contain only non-empty strings")
         if (
             isinstance(allowed_actions, str)
             or any(
@@ -182,9 +225,42 @@ class Governor:
             )
         ):
             raise ValueError("allowed_actions must contain lowercase action IDs")
-        self._connection = sqlite3.connect(
-            str(database), isolation_level=None, check_same_thread=False
+        if approval_required_actions is not None and (
+            isinstance(approval_required_actions, str)
+            or any(
+                not isinstance(action, str)
+                or ACTION_ID_RE.fullmatch(action) is None
+                for action in approval_required_actions
+            )
+        ):
+            raise ValueError(
+                "approval_required_actions must contain lowercase action IDs"
+            )
+        self._allowed_actions = frozenset(allowed_actions)
+        default_approval_actions = frozenset(
+            action
+            for action in self._allowed_actions
+            if not set(action.split("_")) & DESTRUCTIVE_ACTION_PARTS
+            and action != "apply_code_change"
         )
+        if approval_required_actions is None:
+            self._approval_required_actions = default_approval_actions
+        else:
+            self._approval_required_actions = frozenset(
+                approval_required_actions
+            )
+            if not self._approval_required_actions <= self._allowed_actions:
+                raise ValueError(
+                    "approval_required_actions must be a subset of allowed_actions"
+                )
+        if self._approval_required_actions and not callable(approval_verifier):
+            raise ValueError(
+                "approval_verifier is required when actions require approval"
+            )
+        if approval_verifier is not None and not callable(approval_verifier):
+            raise ValueError("approval_verifier must be callable")
+
+        self._connection = _connect_database(database, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         self._clock = clock
@@ -196,7 +272,7 @@ class Governor:
         self._max_context_tokens = max_context_tokens
         self._allowed_organizations = frozenset(allowed_organizations)
         self._allowed_scopes = frozenset(allowed_scopes)
-        self._allowed_actions = frozenset(allowed_actions)
+        self._approval_verifier = approval_verifier
         with self._lock:
             ensure_schema(self._connection)
 
@@ -487,11 +563,13 @@ class Governor:
         *,
         organization_id: str | None,
         scope: str | None,
+        approval: str | None = None,
+        prepare_change: Callable[[str, str, Sequence[str]], bytes],
         inspect_code: Callable[[str, str], Sequence[str]],
-        run_tests: Callable[[str, str, Sequence[str]], bool],
-        apply: Callable[[str, str, Sequence[str]], Any],
+        run_tests: Callable[[str, str, Sequence[str], bytes], bool],
+        apply: Callable[[str, str, Sequence[str], bytes], Any],
     ) -> dict[str, Any]:
-        """Apply a task only after allowlist checks, code inspection, and tests pass."""
+        """Test and approve one prepared change before its application."""
         request_id = str(uuid.uuid4())
         with self._lock:
             agent = self._connection.execute(
@@ -554,11 +632,48 @@ class Governor:
             return self._finish(request_id, agent_id, "hold", "preflight_incomplete")
         inspected_files = tuple(sorted(set(inspected_files)))
         try:
-            tests_passed = run_tests(scope, request, inspected_files)
+            prepared_change = prepare_change(scope, request, inspected_files)
+        except Exception:
+            return self._finish(request_id, agent_id, "hold", "change_prepare_error")
+        if (
+            not isinstance(prepared_change, bytes)
+            or not prepared_change
+            or len(prepared_change) > MAX_PREPARED_CHANGE_BYTES
+        ):
+            return self._finish(request_id, agent_id, "hold", "invalid_prepared_change")
+        change_hash = hashlib.sha256(prepared_change).hexdigest()
+        try:
+            tests_passed = run_tests(
+                scope, request, inspected_files, prepared_change
+            )
         except Exception:
             return self._finish(request_id, agent_id, "hold", "test_execution_error")
         if tests_passed is not True:
             return self._finish(request_id, agent_id, "hold", "tests_failed")
+        approval_failure = self._approval_failure(
+            approval,
+            request_id,
+            agent_id,
+            "apply_code_change",
+            organization_id,
+            scope,
+            request,
+            change_hash,
+        )
+        if approval_failure is not None:
+            return self._finish(
+                request_id,
+                agent_id,
+                "hold",
+                approval_failure,
+                input_tokens=request_tokens,
+                token_count_method=self._token_count_method,
+                audit_details={
+                    "tests_passed": True,
+                    "inspected_files": list(inspected_files),
+                    "change_sha256": change_hash,
+                },
+            )
 
         with self._lock:
             cursor = self._connection.execute(
@@ -570,9 +685,19 @@ class Governor:
             return self._finish(request_id, agent_id, "hold", "precharged_spend")
 
         try:
-            result = apply(scope, request, inspected_files)
+            result = apply(scope, request, inspected_files, prepared_change)
         except Exception:
-            self._finish(request_id, agent_id, "hold", "application_error")
+            self._finish(
+                request_id,
+                agent_id,
+                "hold",
+                "application_error",
+                audit_details={
+                    "inspected_files": list(inspected_files),
+                    "tests_passed": True,
+                    "change_sha256": change_hash,
+                },
+            )
             raise
         audit = self._finish(
             request_id,
@@ -584,10 +709,12 @@ class Governor:
             audit_details={
                 "inspected_files": list(inspected_files),
                 "tests_passed": True,
+                "change_sha256": change_hash,
             },
         )
         audit["inspected_files"] = list(inspected_files)
         audit["tests_passed"] = True
+        audit["change_sha256"] = change_hash
         audit["result"] = result
         return audit
 
@@ -599,11 +726,49 @@ class Governor:
         *,
         organization_id: str | None,
         scope: str | None,
-        execute: Callable[[], Any],
+        arguments: dict[str, Any],
+        execute: Callable[[dict[str, Any]], Any],
+        approval: str | None = None,
     ) -> dict[str, Any]:
         """Run one explicitly allowlisted, non-destructive host action."""
         request_id = str(uuid.uuid4())
         audit_details = {"action": action} if isinstance(action, str) else {}
+        try:
+            if not isinstance(arguments, dict):
+                raise TypeError("action arguments must be a JSON object")
+            arguments_json = json.dumps(
+                arguments,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+        except (TypeError, ValueError):
+            return self._finish(
+                request_id,
+                agent_id,
+                "hold",
+                "invalid_action_arguments",
+                audit_details=audit_details,
+            )
+        if len(arguments_json.encode("utf-8")) > MAX_ACTION_ARGUMENT_BYTES:
+            return self._finish(
+                request_id,
+                agent_id,
+                "hold",
+                "action_arguments_too_large",
+                audit_details=audit_details,
+            )
+        if not callable(execute):
+            return self._finish(
+                request_id,
+                agent_id,
+                "hold",
+                "invalid_action_executor",
+                audit_details=audit_details,
+            )
+        arguments_hash = hashlib.sha256(arguments_json.encode("utf-8")).hexdigest()
+        audit_details["arguments_sha256"] = arguments_hash
         with self._lock:
             agent = self._connection.execute(
                 "SELECT active FROM agents WHERE agent_id = ?", (agent_id,)
@@ -712,6 +877,25 @@ class Governor:
                 token_count_method=self._token_count_method,
                 audit_details=audit_details,
             )
+        if action in self._approval_required_actions:
+            approval_failure = self._approval_failure(
+                approval,
+                request_id,
+                agent_id,
+                action,
+                organization_id,
+                scope,
+                request,
+                arguments_hash,
+            )
+            if approval_failure is not None:
+                return self._finish(
+                    request_id,
+                    agent_id,
+                    "hold",
+                    approval_failure,
+                    audit_details=audit_details,
+                )
         with self._lock:
             cursor = self._connection.execute(
                 "UPDATE agents SET balance = balance - 1 "
@@ -727,7 +911,7 @@ class Governor:
                 audit_details=audit_details,
             )
         try:
-            result = execute()
+            result = execute(json.loads(arguments_json))
         except Exception:
             self._finish(
                 request_id,
@@ -750,6 +934,36 @@ class Governor:
         )
         audit["result"] = result
         return audit
+
+    def _approval_failure(
+        self,
+        approval: str | None,
+        request_id: str,
+        agent_id: str,
+        action: str,
+        organization_id: str | None,
+        scope: str | None,
+        request: str,
+        arguments_hash: str,
+    ) -> str | None:
+        if not isinstance(approval, str) or not approval:
+            return "approval_required"
+        if self._approval_verifier is None:
+            return "approval_unavailable"
+        try:
+            approved = self._approval_verifier(
+                approval,
+                request_id,
+                agent_id,
+                action,
+                organization_id or "",
+                scope or "",
+                request,
+                arguments_hash,
+            )
+        except Exception:
+            return "approval_verification_error"
+        return None if approved is True else "approval_invalid"
 
     def _organization_scope_failure(
         self,
@@ -841,6 +1055,176 @@ class Governor:
                 ).fetchone()
             return dict(row)
 
+    def audit_report(
+        self,
+        *,
+        agent_id: str | None = None,
+        actor_id: str | None = None,
+        request_id: str | None = None,
+        decision: str | None = None,
+        since: float | None = None,
+        until: float | None = None,
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Return a paginated, privacy-preserving report over audit events."""
+        for name, value in (
+            ("agent_id", agent_id),
+            ("actor_id", actor_id),
+            ("request_id", request_id),
+        ):
+            if value is not None and (
+                not isinstance(value, str) or not value.strip()
+            ):
+                raise ValueError(f"{name} must be a non-empty string")
+        if decision is not None and decision not in ("release", "hold", "operator"):
+            raise ValueError("decision must be release, hold, or operator")
+        for name, value in (("since", since), ("until", until)):
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise ValueError(f"{name} must be a finite timestamp")
+        if since is not None and until is not None and since > until:
+            raise ValueError("since must not be after until")
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 10_000
+        ):
+            raise ValueError("limit must be a whole number from 1 to 10000")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a whole number of 0 or greater")
+
+        conditions = ["1 = 1"]
+        params: list[Any] = []
+        for column, value in (
+            ("agent_id", agent_id),
+            ("actor_id", actor_id),
+            ("request_id", request_id),
+            ("decision", decision),
+        ):
+            if value is not None:
+                conditions.append(f"{column} = ?")
+                params.append(value)
+        if since is not None:
+            conditions.append("created_at >= ?")
+            params.append(since)
+        if until is not None:
+            conditions.append("created_at <= ?")
+            params.append(until)
+
+        query = """
+            WITH events AS (
+                SELECT
+                    'governor' AS record_type,
+                    l.id AS record_id,
+                    l.request_id AS request_id,
+                    l.agent_id AS actor_id,
+                    l.agent_id AS agent_id,
+                    l.decision AS decision,
+                    l.payload_json AS payload_json,
+                    l.previous_hash AS previous_hash,
+                    l.entry_hash AS entry_hash,
+                    l.created_at AS created_at,
+                    u.input_tokens AS input_tokens,
+                    u.output_tokens AS output_tokens,
+                    u.tokens_saved AS tokens_saved,
+                    u.token_count_method AS token_count_method
+                FROM log l
+                LEFT JOIN token_usage u ON u.request_id = l.request_id
+                UNION ALL
+                SELECT
+                    'operator' AS record_type,
+                    o.id AS record_id,
+                    o.request_id AS request_id,
+                    o.operator_id AS actor_id,
+                    NULL AS agent_id,
+                    'operator' AS decision,
+                    o.payload_json AS payload_json,
+                    o.previous_hash AS previous_hash,
+                    o.entry_hash AS entry_hash,
+                    o.created_at AS created_at,
+                    NULL AS input_tokens,
+                    NULL AS output_tokens,
+                    NULL AS tokens_saved,
+                    NULL AS token_count_method
+                FROM operator_log o
+            )
+            SELECT record_type, record_id, request_id, actor_id, agent_id,
+                decision, payload_json, previous_hash, entry_hash, created_at,
+                input_tokens, output_tokens, tokens_saved, token_count_method
+            FROM events
+            WHERE """ + " AND ".join(conditions) + """
+            ORDER BY created_at, record_type, record_id
+        """
+        records: list[dict[str, Any]] = []
+        decision_counts: dict[str, int] = {}
+        event_counts: dict[str, int] = {}
+        record_type_counts: dict[str, int] = {}
+        token_totals = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "tokens_saved": 0,
+        }
+        matched_records = 0
+        with self._lock:
+            chain_valid = self.verify_chain()
+            rows = self._connection.execute(query, params)
+            for row in rows:
+                item = dict(row)
+                try:
+                    payload = json.loads(item.pop("payload_json"))
+                except json.JSONDecodeError:
+                    payload = {"audit_payload_valid_json": False}
+                if not isinstance(payload, dict):
+                    payload = {"audit_payload_valid_object": False}
+                item["payload"] = payload
+                item["event"] = (
+                    payload.get("action")
+                    if item["record_type"] == "operator"
+                    else payload.get("reason")
+                )
+                record_type_counts[item["record_type"]] = (
+                    record_type_counts.get(item["record_type"], 0) + 1
+                )
+                decision_counts[item["decision"]] = (
+                    decision_counts.get(item["decision"], 0) + 1
+                )
+                event_key = str(item["event"] or "unspecified")
+                event_counts[event_key] = event_counts.get(event_key, 0) + 1
+                for token_name in token_totals:
+                    token_totals[token_name] += item[token_name] or 0
+                if offset <= matched_records < offset + limit:
+                    records.append(item)
+                matched_records += 1
+
+        return {
+            "chain_valid": chain_valid,
+            "filters": {
+                "agent_id": agent_id,
+                "actor_id": actor_id,
+                "request_id": request_id,
+                "decision": decision,
+                "since": since,
+                "until": until,
+            },
+            "matched_records": matched_records,
+            "returned_records": len(records),
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(records) < matched_records,
+            "truncated": offset > 0 or offset + len(records) < matched_records,
+            "summary": {
+                "record_types": record_type_counts,
+                "decisions": decision_counts,
+                "events": event_counts,
+                "token_totals": token_totals,
+            },
+            "records": records,
+        }
+
     def _is_agent_breaker_restricted(self, agent_id: str) -> bool:
         with self._lock:
             row = self._connection.execute(
@@ -882,7 +1266,7 @@ class Governor:
             rows = self._connection.execute(
                 "SELECT request_id, agent_id, decision, payload_json, "
                 "previous_hash, entry_hash, created_at FROM log ORDER BY id"
-            ).fetchall()
+            )
             previous_hash = ""
             for row in rows:
                 if row["previous_hash"] != previous_hash:
@@ -892,6 +1276,25 @@ class Governor:
                     row["request_id"],
                     row["agent_id"],
                     row["decision"],
+                    row["payload_json"],
+                    row["created_at"],
+                )
+                if row["entry_hash"] != expected_hash:
+                    return False
+                previous_hash = row["entry_hash"]
+            operator_rows = self._connection.execute(
+                "SELECT request_id, operator_id, payload_json, previous_hash, "
+                "entry_hash, created_at FROM operator_log ORDER BY id"
+            )
+            previous_hash = ""
+            for row in operator_rows:
+                if row["previous_hash"] != previous_hash:
+                    return False
+                expected_hash = self._hash_entry(
+                    previous_hash,
+                    row["request_id"],
+                    row["operator_id"],
+                    "operator",
                     row["payload_json"],
                     row["created_at"],
                 )

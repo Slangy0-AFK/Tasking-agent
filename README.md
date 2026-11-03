@@ -1,8 +1,33 @@
 # Tasking-agent
 
+> **EXPERIMENTAL — TESTING ONLY. NOT PRODUCTION READY.**
+>
+> This is a control-plane prototype. Current validation consists of local,
+> deterministic tests and fixtures for experimentation.
+
 A small, single-node RAG control plane. The caller supplies `retrieve(query)`,
 `generate(query, chunks)`, and `version()`; the deterministic governor applies
 fixed gates and records every release or hold in a SQLite hash chain.
+
+## What this prototype helps with
+
+The prototype implements and tests these controls:
+
+- **Request boundaries:** exact organization/scope allowlists, noise checks,
+  rate limits, and fail-closed holds.
+- **Source grounding:** query/source alignment and answer/chunk word-overlap
+  checks to filter responses with insufficient overlap against supplied sources.
+- **Tool and code-change gates:** unknown actions are denied; selected
+  destructive action IDs are always held; allowlisted actions require approval
+  by default. Code changes use a prepared patch, test that patch, require
+  approval bound to its digest, and apply the same bytes.
+- **Resource controls:** query/context limits, token-use estimates, exact-answer
+  caching, precharged spend, request throttling, and a per-agent failure
+  breaker can limit some cost and runaway-work patterns.
+- **Operational traceability:** JSON/CSV audit reports cover governed and
+  operator events, decision reasons, token totals, and hash-chain verification.
+- **Numeric utilities:** base conversion and workload-limit calculations are
+  tested as arithmetic utilities.
 
 ## Requirements
 
@@ -17,6 +42,22 @@ def count_tokens(text: str) -> int:
     # Replace with the tokenizer matching the model used by your adapter.
     return len(text.split())
 
+def verify_host_approval(
+    token: str,
+    request_id: str,
+    agent_id: str,
+    action: str,
+    organization_id: str,
+    scope: str,
+    request: str,
+    evidence_sha256: str,
+) -> bool:
+    # Delegate to the host's authenticated, one-time approval service.
+    return approval_service.verify(
+        token, request_id, agent_id, action, organization_id,
+        scope, request, evidence_sha256
+    ) is True
+
 governor = Governor(
     "tasking-agent.sqlite3",
     token_counter=count_tokens,
@@ -24,6 +65,7 @@ governor = Governor(
     max_context_tokens=2048,
     allowed_organizations=("example-org",),
     allowed_scopes=("tasking agent maintenance",),
+    approval_verifier=verify_host_approval,
 )
 governor.create_agent("research-agent", balance=20)
 
@@ -85,20 +127,27 @@ result = governor.apply_task(
     "Update tasking agent maintenance behavior",
     organization_id="example-org",
     scope="tasking agent maintenance",
+    approval="one-time-token-from-approval-service",
+    prepare_change=prepare_change_in_isolated_worktree,
     inspect_code=inspect_relevant_code,
     run_tests=run_relevant_tests,
     apply=apply_code_change,
 )
 ```
 
-`inspect_code(scope, request)` must return the inspected file paths. The test
-callback receives those paths and must return the literal `True`; exceptions,
-empty inspection results, or failed tests prevent application. On success,
-the inspected paths and test result are included in the hash-chained audit
-record. These callbacks are a trusted integration boundary: the host must make
-the inspector enumerate all relevant code and tests and make the test runner
-actually execute them. The governor cannot independently verify callback
-honesty or repository coverage.
+`inspect_code(scope, request)` must return the inspected file paths.
+`prepare_change(scope, request, inspected_files)` must produce the exact patch
+as bytes. `run_tests(scope, request, inspected_files, prepared_change)` must
+test those exact bytes in an isolated worktree and return the literal `True`.
+The approval verifier receives a SHA-256 digest of the patch; it must validate
+a short-lived, single-use approval bound to the request ID, agent, action,
+organization, scope, request text, and digest. `apply` receives the same patch
+bytes. Empty inspection results, malformed patches, missing/invalid approval,
+exceptions, or failed tests prevent application. The patch digest, inspected
+paths, and test result are included in the audit record. The callbacks and
+approval verifier remain trusted host components; the governor cannot prove
+they inspect the entire repository, test the exact patch, or authenticate the
+approver.
 
 ## Gating host actions
 
@@ -115,6 +164,7 @@ governor = Governor(
     allowed_organizations=("example-org",),
     allowed_scopes=("tasking agent maintenance",),
     allowed_actions=("read_file", "search", "inspect_code", "run_tests"),
+    approval_verifier=verify_host_approval,
 )
 
 result = governor.execute_action(
@@ -123,7 +173,9 @@ result = governor.execute_action(
     "Read tasking agent maintenance instructions",
     organization_id="example-org",
     scope="tasking agent maintenance",
-    execute=lambda: host_read_file("README.md"),
+    arguments={"path": "README.md"},
+    approval="one-time-token-from-approval-service",
+    execute=lambda arguments: host_read_file(arguments["path"]),
 )
 ```
 
@@ -133,7 +185,16 @@ hosting application routes **all** agent tool calls through it; direct host
 tool access, deceptive action callbacks, and actions outside the configured
 IDs are not controlled by this library. The host must also authenticate the
 organization, choose the correct scope, and map each action ID to its intended
-operation.
+operation. By default, every allowlisted action requires approval; an operator
+may explicitly narrow `approval_required_actions`, but should only do so for
+reviewed, read-only actions. The approval token is never written to the audit
+log. Arguments must be JSON serializable and no larger than 16 KiB; the log
+stores their digest, not their values.
+
+The SQLite connections use WAL mode, a five-second busy timeout, and full
+synchronous commits. Keep the database on a local filesystem; WAL is not
+appropriate for network filesystems. These settings improve local durability
+and contention handling but do not turn SQLite into a multi-node database.
 
 The query limit defaults to 512 tokens and the retrieved-context limit to 2048.
 Oversized queries are held as `query_token_limit`; retrieved chunks are ranked
@@ -183,10 +244,42 @@ python -m mathmesh_governor --db tasking-agent.sqlite3 reset-agent --agent resea
 ```
 
 `pause` and `refresh` are trusted operator actions, not an authenticated network
-API. Restriction state is persisted in the same SQLite database. An agent is
-also held after 60 consecutive generation or citation failures. The count is
-cleared by a successful grounded generation; a tripped breaker requires the
-operator `reset-agent` action above.
+API. Restriction state is persisted in the same SQLite database, and state
+changes are recorded in the operator audit chain. An agent is also held after
+60 consecutive generation or citation failures. The count is cleared by a
+successful grounded generation; a tripped breaker requires the operator
+`reset-agent` action above.
+
+## Audit reporting
+
+`Governor.audit_report()` returns a filtered, paginated report containing
+governed release/hold events and operator pause, refresh, and breaker-reset
+events. It includes decision reasons, event details, token totals, timestamps,
+hash-chain values, and an overall `chain_valid` result:
+
+```python
+report = governor.audit_report(
+    agent_id="research-agent",
+    decision="hold",
+    since=1760000000,
+    limit=500,
+    offset=0,
+)
+```
+
+The operator CLI can print JSON or CSV:
+
+```sh
+python -m mathmesh_governor --db tasking-agent.sqlite3 audit-report --format json
+python -m mathmesh_governor --db tasking-agent.sqlite3 audit-report --format csv --actor alice
+```
+
+Filters include agent, actor, request ID, decision (`release`, `hold`, or
+`operator`), and Unix timestamp bounds. Reports include stored payload metadata,
+but not full prompts, approval tokens, or raw action arguments; action and patch
+argument digests are recorded instead. The report verifies both event chains.
+The chain remains in the same SQLite database, and reports are not externally
+signed or anchored.
 
 ## Base conversion and workload sizing
 
@@ -210,13 +303,6 @@ python workload_limits.py 2048 --json
 
 These are recommendations for callers to apply to their own scheduler; the RAG
 governor does not create or schedule background tasks.
-
-## Limits
-
-This lab control plane is not a production security system. N-gram overlap is
-not a truth check, and the governor does not defend against prompt injection,
-secrets in source data, or untrusted identity provisioning. SQLite and the
-operator CLI are intended for a trusted, single-node deployment.
 
 ## Tests
 
