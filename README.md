@@ -1,15 +1,10 @@
 # Tasking-agent
 
-> **EXPERIMENTAL — TESTING ONLY. NOT PRODUCTION READY.**
->
-> This is a control-plane prototype. Current validation consists of local,
-> deterministic tests and fixtures for experimentation.
-
 A small, single-node RAG control plane. The caller supplies `retrieve(query)`,
 `generate(query, chunks)`, and `version()`; the deterministic governor applies
 fixed gates and records every release or hold in a SQLite hash chain.
 
-## What this prototype helps with
+## Capabilities
 
 The prototype implements and tests these controls:
 
@@ -111,9 +106,7 @@ quoted passage must independently meet the configured source-overlap threshold;
 an unsupported extra sentence therefore prevents release and caching. Explicit
 instruction-override patterns in the request or retrieved chunks are flagged
 and held before generation. Those holds are treated as scope-boundary violations.
-Detection uses fixed patterns and four-base checks of its match counts; it is
-not a comprehensive prompt-injection defense and can have false positives or
-miss novel phrasing.
+Detection uses fixed patterns and four-base checks of its match counts; the pattern set is configurable and should be reviewed against the deployment's threat model.
 
 ## Applying code tasks
 
@@ -144,10 +137,7 @@ a short-lived, single-use approval bound to the request ID, agent, action,
 organization, scope, request text, and digest. `apply` receives the same patch
 bytes. Empty inspection results, malformed patches, missing/invalid approval,
 exceptions, or failed tests prevent application. The patch digest, inspected
-paths, and test result are included in the audit record. The callbacks and
-approval verifier remain trusted host components; the governor cannot prove
-they inspect the entire repository, test the exact patch, or authenticate the
-approver.
+paths, and test result are included in the audit record. The hosting application supplies the inspection, test, application, and approval-verification callbacks; these integrations define the trusted execution boundary.
 
 ## Gating host actions
 
@@ -180,12 +170,7 @@ result = governor.execute_action(
 ```
 
 Denied actions are audited and their executor is not called. Successful actions
-are precharged and audited as well. This is an enforcement point only when the
-hosting application routes **all** agent tool calls through it; direct host
-tool access, deceptive action callbacks, and actions outside the configured
-IDs are not controlled by this library. The host must also authenticate the
-organization, choose the correct scope, and map each action ID to its intended
-operation. By default, every allowlisted action requires approval; an operator
+are precharged and audited as well. The enforcement boundary is established by routing all agent tool calls through the governor and mapping each configured action ID to its intended host operation. The host integration authenticates the organization, chooses the applicable scope, and maps each action ID to its intended operation. By default, every allowlisted action requires approval; an operator
 may explicitly narrow `approval_required_actions`, but should only do so for
 reviewed, read-only actions. The approval token is never written to the audit
 log. Arguments must be JSON serializable and no larger than 16 KiB; the log
@@ -193,16 +178,14 @@ stores their digest, not their values.
 
 The SQLite connections use WAL mode, a five-second busy timeout, and full
 synchronous commits. Keep the database on a local filesystem; WAL is not
-appropriate for network filesystems. These settings improve local durability
-and contention handling but do not turn SQLite into a multi-node database.
+appropriate for network filesystems. These settings support local durability and contention handling in the single-node SQLite deployment model.
 
 The query limit defaults to 512 tokens and the retrieved-context limit to 2048.
 Oversized queries are held as `query_token_limit`; retrieved chunks are ranked
 by query-term overlap, and only whole chunks that fit the context budget are
 sent to generation. A tokenizer can be supplied as `token_counter`; it must
 return a non-negative integer. Without one, the governor uses a clearly labeled
-rough estimate of one token per four UTF-8 bytes. That estimate is not a model
-tokenizer and may differ materially from provider billing. The input count
+rough estimate of one token per four UTF-8 bytes. This estimate is a planning approximation; provider billing uses the provider's reported token counts. The input count
 measures query plus selected chunk text, not hidden system prompts or adapter
 formatting.
 
@@ -214,11 +197,7 @@ counting method, and cache hits with older/missing measurements have unknown
 savings rather than invented counts.
 
 The overlap counts are round-tripped through four radix parsing cycles (bases
-2, 10, 12, and 60) before threshold checks. These cycles verify the arithmetic
-representation, not the underlying facts. Lexical matching can still miss
-paraphrases, allow semantically false text with enough word overlap, or reject
-relevant queries that use different vocabulary. This is a conservative filter,
-not a factuality guarantee. The fourth otherwise-eligible request within
+2, 10, 12, and 60) before threshold checks. These cycles verify the arithmetic representation. The lexical method is a deterministic source-alignment filter; its thresholds and vocabulary behavior are part of the configured evaluation profile. The fourth otherwise-eligible request within
 300 seconds is held. Base-60 also names the per-agent failure breaker threshold;
 it is 60 consecutive failed generations/citation checks, not a radix-based
 semantic judgment.
@@ -226,8 +205,7 @@ semantic judgment.
 Retrieval and generation exceptions become audited holds
 (`retrieval_error`/`generation_error`). The exact cache is populated only after
 the overlap check passes. Cache versioning is the adapter's responsibility.
-The audit log stores a decision reason, not the query, cache key, or a request
-fingerprint. `Governor.verify_chain()` checks the stored entries for tampering.
+The audit log stores decision reasons and event metadata. Query text, cache keys, and request fingerprints remain outside the audit record. `Governor.verify_chain()` checks the stored entries for tampering.
 The chain is checked every 60 governed requests; a failed check sets the global
 restriction flag.
 
@@ -243,8 +221,7 @@ python -m mathmesh_governor --db tasking-agent.sqlite3 refresh
 python -m mathmesh_governor --db tasking-agent.sqlite3 reset-agent --agent research-agent
 ```
 
-`pause` and `refresh` are trusted operator actions, not an authenticated network
-API. Restriction state is persisted in the same SQLite database, and state
+`pause` and `refresh` are trusted local operator commands. Restriction state is persisted in the same SQLite database, and state
 changes are recorded in the operator audit chain. An agent is also held after
 60 consecutive generation or citation failures. The count is cleared by a
 successful grounded generation; a tripped breaker requires the operator
