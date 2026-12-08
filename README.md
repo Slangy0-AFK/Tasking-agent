@@ -6,7 +6,7 @@ fixed gates and records every release or hold in a SQLite hash chain.
 
 ## Capabilities
 
-The prototype implements and tests these controls:
+The governor implements and tests these controls:
 
 - **Request boundaries:** exact organization/scope allowlists, noise checks,
   rate limits, and fail-closed holds.
@@ -103,15 +103,14 @@ Retrieved chunks must share at least one
 non-stopword term with the query; otherwise the request is held as
 `query_alignment` before spending or generation. Every answer clause and every
 quoted passage must independently meet the configured source-overlap threshold;
-an unsupported extra sentence therefore prevents release and caching. Explicit
+each answer clause must satisfy the configured source-overlap threshold for release and caching. Explicit
 instruction-override patterns in the request or retrieved chunks are flagged
 and held before generation. Those holds are treated as scope-boundary violations.
 Detection uses fixed patterns and four-base checks of its match counts; the pattern set is configurable and should be reviewed against the deployment's threat model.
 
 ## Applying code tasks
 
-Code changes must go through `apply_task`, not an unguarded application
-callback. It requires an allowlisted organization and scope, and invokes code
+Use `apply_task` as the governed code-change execution path. It requires an allowlisted organization and scope, and invokes code
 inspection and tests before the application callback:
 
 ```python
@@ -141,8 +140,7 @@ paths, and test result are included in the audit record. The hosting application
 
 ## Gating host actions
 
-Route every agent-proposed host/tool action through `execute_action`; do not
-call tool executors directly. Actions are denied by default unless their exact
+Route agent-proposed host and tool actions through `execute_action`. Actions are denied by default unless their exact
 lowercase ID appears in `allowed_actions`. Destructive IDs containing parts
 such as `kill`, `self_delete`, `delete`, `terminate`, `shutdown`, `erase`, or
 `wipe` are always held, even if configured. Code changes must use `apply_task`
@@ -172,8 +170,7 @@ result = governor.execute_action(
 Denied actions are audited and their executor is not called. Successful actions
 are precharged and audited as well. The enforcement boundary is established by routing all agent tool calls through the governor and mapping each configured action ID to its intended host operation. The host integration authenticates the organization, chooses the applicable scope, and maps each action ID to its intended operation. By default, every allowlisted action requires approval; an operator
 may explicitly narrow `approval_required_actions`, but should only do so for
-reviewed, read-only actions. The approval token is never written to the audit
-log. Arguments must be JSON serializable and no larger than 16 KiB; the log
+reviewed, read-only actions. Audit records retain approval metadata without storing approval token values. Arguments must be JSON serializable and no larger than 16 KiB; the log
 stores their digest, not their values.
 
 The SQLite connections use WAL mode, a five-second busy timeout, and full
@@ -199,8 +196,7 @@ savings rather than invented counts.
 The overlap counts are round-tripped through four radix parsing cycles (bases
 2, 10, 12, and 60) before threshold checks. These cycles verify the arithmetic representation. The lexical method is a deterministic source-alignment filter; its thresholds and vocabulary behavior are part of the configured evaluation profile. The fourth otherwise-eligible request within
 300 seconds is held. Base-60 also names the per-agent failure breaker threshold;
-it is 60 consecutive failed generations/citation checks, not a radix-based
-semantic judgment.
+the threshold is 60 consecutive failed generations or citation checks.
 
 Retrieval and generation exceptions become audited holds
 (`retrieval_error`/`generation_error`). The exact cache is populated only after
